@@ -48,6 +48,8 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           UPDATE_TYPE: ${{ steps.meta.outputs.update-type }}
           NAMES: ${{ steps.meta.outputs.dependency-names }}
+          DEPS: ${{ steps.meta.outputs.updated-dependencies-json }}
+        shell: bash
         run: |
           note() { gh pr comment "$PR" --repo "$REPO" --body "Security auto-merge: $1" >/dev/null || true; echo "$1"; echo "go=no" >> "$GITHUB_OUTPUT"; exit 0; }
           gh api repos/scalusapp/scalus-ci-tools/contents/AUTOMERGE_OFF >/dev/null 2>&1 \
@@ -58,6 +60,32 @@ jobs:
           esac
           echo "$NAMES" | tr ',' '\n' | grep -qE '^ *@(capacitor|capawesome)/' \
             && note "touches the native app ($NAMES), needs a store build, left for a person."
+          # Age gate (14 Dec 2026). A poisoned release is usually caught and pulled from npm within a
+          # day or two, so a version younger than MIN_DAYS waits. The daily automerge-retry job in
+          # this repo re-runs a waiting pull request once it is old enough. Before any merge the
+          # version must still be on npm and not deprecated.
+          MIN_DAYS=3
+          now=$(date -u +%s); young=""
+          [ -n "$DEPS" ] && [ "$DEPS" != "[]" ] || note "could not read which versions this updates, left for a person."
+          while IFS=$'\t' read -r name ver; do
+            [ -n "$name" ] || continue
+            info=$(curl -sf -m 20 "https://registry.npmjs.org/${name/\//%2F}") \
+              || note "could not read \`$name\` from npm, left for a person."
+            pub=$(printf '%s' "$info" | jq -r --arg v "$ver" '.time[$v] // ""')
+            [ -n "$pub" ] || note "\`$name@$ver\` is no longer on npm (it may have been pulled), left for a person."
+            dep=$(printf '%s' "$info" | jq -r --arg v "$ver" '.versions[$v].deprecated // ""')
+            [ -z "$dep" ] || note "\`$name@$ver\` is deprecated on npm (\"${dep:0:120}\"), left for a person."
+            age=$(( (now - $(date -u -d "$pub" +%s)) / 86400 ))
+            [ "$age" -ge "$MIN_DAYS" ] || young="$young \`$name@$ver\` (${age} days old)"
+          done < <(printf '%s' "$DEPS" | jq -r '.[] | [.dependencyName, .newVersion] | @tsv')
+          if [ -n "$young" ]; then
+            last=$(gh pr view "$PR" --repo "$REPO" --json comments \
+              --jq '[.comments[] | select(.body | startswith("Security auto-merge:"))] | last | .body // ""')
+            case "$last" in
+              "Security auto-merge: waiting"*) echo "still waiting:$young"; echo "go=no" >> "$GITHUB_OUTPUT"; exit 0 ;;
+            esac
+            note "waiting, a release younger than $MIN_DAYS days is held back:$young. Retried daily by automerge-retry."
+          fi
           echo "go=yes" >> "$GITHUB_OUTPUT"
 
   build:

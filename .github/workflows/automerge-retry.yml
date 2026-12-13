@@ -1,0 +1,49 @@
+# Automerge retry (14 Dec 2026). security-automerge.yml holds back any package release younger than
+# 3 days (a poisoned release is usually caught and pulled from npm within a day or two) and leaves a
+# "Security auto-merge: waiting" comment on the pull request. Once a day this re-runs the
+# security-automerge run of every open Dependabot pull request in scalusapp whose last auto-merge
+# comment says waiting, so it merges by itself once the release is old enough. A re-run keeps the
+# Dependabot rules of the first run (read only build, Dependabot secrets only).
+# Token: AUTOMERGE_RETRY_TOKEN, a fine-grained token on scalusapp, all repositories, Actions read and
+# write, Pull requests read, Metadata read. It can re-run workflows and read pull requests, nothing
+# else: no code, no merges, no settings. With no token this does nothing and says so.
+# Alarm: pings Healthchecks slug automerge-retry when HC_PING_KEY is set.
+name: automerge-retry
+on:
+  schedule:
+    - cron: "23 22 * * *" # 9:23am Melbourne (AEDT)
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  retry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Re-run waiting Dependabot pull requests
+        env:
+          GH_TOKEN: ${{ secrets.AUTOMERGE_RETRY_TOKEN }}
+          HC_PING_KEY: ${{ secrets.HC_PING_KEY }}
+        shell: bash
+        run: |
+          set -u
+          ping() { [ -n "${HC_PING_KEY:-}" ] && curl -fsS -m 10 --retry 3 -o /dev/null "https://hc-ping.com/$HC_PING_KEY/automerge-retry$1" || true; }
+          if [ -z "${GH_TOKEN:-}" ]; then echo "no AUTOMERGE_RETRY_TOKEN yet, nothing to do"; ping ""; exit 0; fi
+          fail=0; n=0
+          repos=$(gh search prs --owner scalusapp --author app/dependabot --state open --limit 200 \
+            --json repository --jq '.[].repository.nameWithOwner' | sort -u) || { ping /fail; exit 1; }
+          for repo in $repos; do
+            for pr in $(gh pr list -R "$repo" --author app/dependabot --state open --json number --jq '.[].number'); do
+              last=$(gh pr view "$pr" -R "$repo" --json comments \
+                --jq '[.comments[] | select(.body | startswith("Security auto-merge:"))] | last | .body // ""')
+              case "$last" in "Security auto-merge: waiting"*) ;; *) continue ;; esac
+              sha=$(gh pr view "$pr" -R "$repo" --json headRefOid --jq .headRefOid)
+              run=$(gh run list -R "$repo" --workflow security-automerge.yml --commit "$sha" --event pull_request \
+                --limit 1 --json databaseId,status --jq '.[0] | select(.status == "completed") | .databaseId')
+              [ -n "$run" ] || { echo "$repo#$pr: no finished run for $sha, skipped"; continue; }
+              if gh run rerun "$run" -R "$repo"; then echo "$repo#$pr: re-ran $run"; n=$((n+1)); else echo "$repo#$pr: re-run failed"; fail=1; fi
+            done
+          done
+          echo "re-ran $n"
+          [ "$fail" = 0 ] && ping "" || ping /fail
+          exit "$fail"
